@@ -114,8 +114,9 @@
     <Compile Include="CommandHelp.cs" />
     <Compile Include="PersonalReplySettings.cs" />
     <Compile Include="PersonalReplyAi.cs" />
+    <Compile Include="PersonalFactMemory.cs" />
     <Compile Include="PersonalReplyActions.cs" />
-    <Compile Include="PersonalEmoticonHistory.cs" />
+    <Compile Include="PersonalExpressionHistory.cs" />
     <Compile Include="PersonalActionMemory.cs" />
     <Compile Include="PersonalActionSender.cs" />
     <Compile Include="PersonalReplyCoordinator.cs" />

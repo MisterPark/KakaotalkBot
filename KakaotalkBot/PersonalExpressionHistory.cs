@@ -5,16 +5,37 @@ using Newtonsoft.Json.Linq;
 
 namespace KakaotalkBot
 {
-    internal sealed class PersonalEmoticonHistory
+    internal sealed class PersonalExpressionHistory
     {
-        private sealed class Turn { internal bool Own; internal string Id; internal long At; }
-        private readonly Queue<Turn> recent = new Queue<Turn>();
-        internal void Add(ChatMessage message)
+        private sealed class Turn
         {
-            recent.Enqueue(new Turn { Own = message.IsOwn, Id = message.EmoticonId, At = message.SendAt });
+            internal bool Own, OwnerText, Kieuk, Hieut, TearVowel;
+            internal string Id;
+            internal long At;
+        }
+        private readonly Queue<Turn> recent = new Queue<Turn>();
+        internal void Add(ChatMessage message, bool automaticReply = false)
+        {
+            string text = message.IsOwn && !automaticReply && message.EmoticonId == null && !message.IsUnsupported ? message.Message : null;
+            recent.Enqueue(new Turn {
+                Own = message.IsOwn, Id = automaticReply ? null : message.EmoticonId, At = message.SendAt,
+                OwnerText = !string.IsNullOrWhiteSpace(text), Kieuk = text != null && text.Contains("ㅋ"),
+                Hieut = text != null && text.Contains("ㅎ"), TearVowel = text != null && (text.Contains("ㅜ") || text.Contains("ㅠ"))
+            });
             while (recent.Count > 1000) recent.Dequeue();
         }
-        internal JObject Snapshot(IEnumerable<PersonalEmoticon> available)
+        internal JObject TextStyle()
+        {
+            var texts = recent.Where(t => t.OwnerText).ToList();
+            return new JObject {
+                ["text_messages"] = texts.Count,
+                ["with_ㅋ"] = texts.Count(t => t.Kieuk),
+                ["with_ㅎ"] = texts.Count(t => t.Hieut),
+                ["with_ㅜ_or_ㅠ"] = texts.Count(t => t.TearVowel),
+                ["without_these_marks"] = texts.Count(t => !t.Kieuk && !t.Hieut && !t.TearVowel)
+            };
+        }
+        internal JObject EmoticonUsage(IEnumerable<PersonalEmoticon> available)
         {
             var allowed = new HashSet<string>(available.Select(e => e.Id));
             var mine = recent.Where(t => t.Own && t.Id != null).GroupBy(t => t.Id).OrderByDescending(g => g.Count()).ThenBy(g => g.Key);

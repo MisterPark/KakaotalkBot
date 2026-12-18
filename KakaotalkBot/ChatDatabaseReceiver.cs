@@ -23,6 +23,10 @@ namespace KakaotalkBot
         public string SourcePath { get { return Path.Combine(AccountPath, "chat_data", "chatLogs_" + ChatId + ".edb"); } }
         public bool IsDirect { get { return Kind == "DirectChat" || Kind == "OD"; } }
         public bool IsPersonalDirect { get { return Kind == "DirectChat" && LinkId == 0 && DirectUserId > 0; } }
+        internal bool IsPersonalGroup { get { return Kind == "MultiChat" && LinkId == 0; } }
+        internal bool SupportsPersonalReply { get { return IsPersonalDirect || IsPersonalGroup; } }
+        internal bool AcceptsPersonalAuthor(long author, bool own)
+        { return author > 0 && (own || IsPersonalGroup || author == DirectUserId); }
         public bool IsOpenGroup { get { return LinkId > 0 && !IsDirect; } }
         public string Identity { get { return AccountPath + ":" + ChatId; } }
     }
@@ -37,6 +41,7 @@ namespace KakaotalkBot
         public bool IsDirect;
         public bool IsOwn;
         public bool IsHistory;
+        public bool IsPersonal;
         public bool IsUnsupported;
         public string EmoticonId;
         public bool RoleChanged;
@@ -335,10 +340,10 @@ namespace KakaotalkBot
         internal static ChatMessage PersonalMedia(ChatRoomInfo room, object[] row, ChatUserDirectory users)
         {
             long author = ChatCatalog.Number(row[1]), type = ChatCatalog.Number(row[2]);
-            if (type == 0 || type == 1 || type == 26 || ChatCatalog.Number(row[5]) != 0 || author != room.DirectUserId && !users.OwnIds.Contains(author)) return null;
+            if (type == 0 || type == 1 || type == 26 || ChatCatalog.Number(row[5]) != 0 || !room.AcceptsPersonalAuthor(author, users.OwnIds.Contains(author))) return null;
             string emoticon = EmoticonIdentity(type, Convert.ToString(row[7]));
             return new ChatMessage { ChatId = room.ChatId, LogId = ChatCatalog.Number(row[0]), AuthorId = author,
-                SendAt = ChatCatalog.Number(row[3]), IsDirect = true, IsOwn = users.OwnIds.Contains(author), IsUnsupported = emoticon == null,
+                SendAt = ChatCatalog.Number(row[3]), IsDirect = room.IsDirect, IsOwn = users.OwnIds.Contains(author), Nickname = users.Find(author, room.LinkId), IsUnsupported = emoticon == null,
                 EmoticonId = emoticon, Message = emoticon == null ? null : "[카카오톡 이모티콘 " + emoticon + "]" };
         }
         public static List<ChatMessage> Decode(ChatRoomInfo room, object[] row, ChatUserDirectory users, bool direct)
@@ -500,24 +505,25 @@ namespace KakaotalkBot
         public ChatDatabaseReceiver(ChatRoomInfo room, long ownId = 0) { target = room; this.ownId = ownId; }
         internal ChatDatabaseReceiver(ChatRoomInfo[] rooms, bool importHistory)
         {
-            if (rooms == null || rooms.Length == 0 || rooms.Length > 10 || rooms.Any(r => !r.IsPersonalDirect) ||
+            if (rooms == null || rooms.Length == 0 || rooms.Length > 10 || rooms.Any(r => !r.SupportsPersonalReply) ||
                 rooms.Select(r => r.Identity).Distinct().Count() != rooms.Length || rooms.Any(r => r.AccountPath != rooms[0].AccountPath || r.ProcessId != rooms[0].ProcessId))
-                throw new ArgumentException("같은 계정의 일반 1:1 대화를 1~10개 선택하세요.");
+                throw new ArgumentException("같은 계정의 일반 1:1 대화 또는 단톡방을 1~10개 선택하세요.");
             personalRooms = (ChatRoomInfo[])rooms.Clone(); target = rooms[0]; importPersonalHistory = importHistory;
             personalStartedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         }
         internal static bool MatchesPersonalRoom(ChatRoomInfo expected, IEnumerable<ChatRoomInfo> catalog)
         {
             var current = catalog.Where(r => r.AccountPath == expected.AccountPath && r.ChatId == expected.ChatId).ToArray();
-            return current.Length == 1 && current[0].IsPersonalDirect && current[0].DirectUserId == expected.DirectUserId &&
+            return current.Length == 1 && current[0].SupportsPersonalReply && current[0].Kind == expected.Kind && current[0].DirectUserId == expected.DirectUserId &&
                 current[0].ProcessId == expected.ProcessId && current[0].Name == expected.Name &&
                 catalog.Count(r => r.AccountPath == expected.AccountPath && r.Name == expected.Name) == 1;
         }
+        internal bool HasPendingMessages { get { return messages.Count != 0; } }
         internal bool CanSendPersonal(ChatRoomInfo room)
         {
-            return Volatile.Read(ref disposed) == 0 && !Completion.IsCompleted && messages.Count == 0 &&
+            return Volatile.Read(ref disposed) == 0 && !Completion.IsCompleted && !HasPendingMessages &&
                 DateTime.UtcNow.Ticks - Interlocked.Read(ref personalVerifiedAt) <= TimeSpan.FromSeconds(10).Ticks &&
-                Volatile.Read(ref verifiedPersonalRooms).Any(r => r.Identity == room.Identity && r.DirectUserId == room.DirectUserId && r.Name == room.Name);
+                Volatile.Read(ref verifiedPersonalRooms).Any(r => r.Identity == room.Identity && r.Kind == room.Kind && r.DirectUserId == room.DirectUserId && r.Name == room.Name);
         }
         public void Start() { if (worker == null) worker = Task.Run((Action)Run); }
         public bool TryRead(out ChatMessage message) { return messages.TryTake(out message); }
@@ -625,7 +631,7 @@ namespace KakaotalkBot
                                 {
                                     Session personal;
                                     if (sessions.TryGetValue(room.SourcePath, out personal) && personal.Key != null) Pump(personal, room, null);
-                                    else directStatus = " · 선택한 1:1 채팅창을 한 번 열어 주세요";
+                                    else directStatus = " · 선택한 채팅창을 한 번 열어 주세요";
                                 }
                                 if (verifiedPersonalRooms.Length != personalRooms.Length) directStatus = " · 이름/참여자가 바뀌거나 이름이 중복된 방은 전송 보류";
                             }
@@ -685,7 +691,7 @@ namespace KakaotalkBot
             }
             if (!users.OwnIds.Any(id => id > 0)) throw new IOException(personalRooms == null
                 ? "본인 작성자 ID를 확인하지 못했습니다. '나와의 채팅'을 열고 다시 시도하거나 본인 ID를 입력해 주세요."
-                : "본인 계정을 확인하지 못했습니다. '나와의 채팅'을 열거나 선택한 상대에게 PC 카카오톡에서 직접 답장한 뒤 다시 시작하세요.");
+                : "본인 계정을 확인하지 못했습니다. '나와의 채팅'을 열거나 선택한 방에서 PC 카카오톡으로 직접 메시지를 보낸 뒤 다시 시작하세요.");
             var incoming = session.Cursor.Read(session.Snapshot.OutputPath);
             if (personalRooms != null && !session.HistorySent)
             {
@@ -696,12 +702,10 @@ namespace KakaotalkBot
                     history.Reverse();
                     foreach (var row in history)
                     {
-                        var decoded = ChatMessageDecoder.Decode(room, row, users, false);
-                        var media = ChatMessageDecoder.PersonalMedia(room, row, users); if (media != null) decoded.Add(media);
-                        foreach (var message in decoded)
+                        foreach (var message in DecodePersonal(room, row))
                         {
-                            if (message.RoomEvent != ChatRoomEvent.None || message.RoleChanged || !message.IsOwn && message.AuthorId != room.DirectUserId) continue;
-                            message.IsHistory = true; message.IsDirect = true; messages.Add(message, cancellation.Token);
+                            message.IsHistory = true;
+                            messages.Add(message, cancellation.Token);
                         }
                     }
                 }
@@ -709,18 +713,9 @@ namespace KakaotalkBot
             }
             foreach (object[] row in incoming)
             {
-                if (personalRooms != null)
+                var decoded = personalRooms != null ? DecodePersonal(room, row) : ChatMessageDecoder.Decode(room, row, users, watch != null);
+                foreach (ChatMessage message in decoded)
                 {
-                    var media = ChatMessageDecoder.PersonalMedia(room, row, users);
-                    if (media != null) messages.Add(media, cancellation.Token);
-                }
-                foreach (ChatMessage message in ChatMessageDecoder.Decode(room, row, users, watch != null))
-                {
-                    if (personalRooms != null)
-                    {
-                        if (message.RoomEvent != ChatRoomEvent.None || message.RoleChanged || !message.IsOwn && message.AuthorId != room.DirectUserId) continue;
-                        message.IsDirect = true;
-                    }
                     if (watch != null)
                     {
                         if (message.AuthorId != room.DirectUserId || message.AuthorId != watch.AuthorId) continue;
@@ -730,6 +725,21 @@ namespace KakaotalkBot
                         ChatEventDiagnostics.Write("received", message);
                 }
                 session.Cursor.Accept(row);
+            }
+        }
+
+        private IEnumerable<ChatMessage> DecodePersonal(ChatRoomInfo room, object[] row)
+        {
+            var decoded = ChatMessageDecoder.Decode(room, row, users, false);
+            var media = ChatMessageDecoder.PersonalMedia(room, row, users);
+            if (media != null) decoded.Add(media);
+            foreach (var message in decoded)
+            {
+                if (message.RoomEvent != ChatRoomEvent.None || message.RoleChanged ||
+                    !room.AcceptsPersonalAuthor(message.AuthorId, message.IsOwn)) continue;
+                message.IsPersonal = true;
+                message.IsDirect = room.IsDirect;
+                yield return message;
             }
         }
 

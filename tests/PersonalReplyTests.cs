@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -46,13 +47,14 @@ internal static partial class PersonalReplyTests
         internal string Url, Authorization, Json;
         internal HttpStatusCode Code = HttpStatusCode.OK;
         internal string ErrorBody = "secret-error-details";
+        internal string SuccessBody;
         internal TimeSpan? RetryAfter;
         internal int Requests;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             token.ThrowIfCancellationRequested(); Requests++; Url = request.RequestUri.ToString(); Authorization = request.Headers.Authorization.ToString();
             Json = await request.Content.ReadAsStringAsync();
-            var result = new HttpResponseMessage(Code) { Content = new StringContent(Code == HttpStatusCode.OK ? Response("reply", "응 ㅎㅎ") : ErrorBody) };
+            var result = new HttpResponseMessage(Code) { Content = new StringContent(Code == HttpStatusCode.OK ? SuccessBody ?? Response("reply", "응 ㅎㅎ") : ErrorBody) };
             if (RetryAfter.HasValue) result.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(RetryAfter.Value);
             return result;
         }
@@ -70,6 +72,9 @@ internal static partial class PersonalReplyTests
     private static void Run()
     {
         ContactNoteSelection();
+        GroupReplySelection();
+        PersonMemoryChecks();
+        InterruptedTextInput();
         ActionChoices();
         var config = new PersonalReplySettings();
         Reject(() => config.GetApiKey()); config.SetApiKey("test-only-secret");
@@ -160,7 +165,8 @@ internal static partial class PersonalReplyTests
         Check(engine.CanSend(pendingTicket), "Current reply ticket accepted");
         engine.Receive(Message(10, 14, "정정할게"));
         Check(!engine.CanSend(pendingTicket), "New inbound invalidates queued reply");
-        delivery.SetException(new OperationCanceledException()); Thread.Sleep(20); engine.Tick(); now = now.AddSeconds(9); engine.Tick(); Wait(() => fake.Count == 3);
+        Check(!engine.TryBeginSend(pendingTicket), "Revoked reply exits before sending");
+        delivery.SetResult(0); Thread.Sleep(20); engine.Tick(); now = now.AddSeconds(9); engine.Tick(); Wait(() => fake.Count == 3);
         Check(fake.At(2).Prompt.History.Last().Text == "정정할게", "Cancelled queued send regenerates from newest message");
         fake.At(2).Result.SetResult(new PersonalReplyDecision { Action = "hold", Text = "", Reason = "일정 확인 필요" });
         Wait(() => engine.View().First().Status.Contains("직접 확인 필요"), engine.Tick);
@@ -169,23 +175,234 @@ internal static partial class PersonalReplyTests
 
         fake = new FakeAi(); pendingTicket = null;
         engine = new PersonalReplyCoordinator(new[] { a }, config, fake, true, (ticket, token) => { pendingTicket = ticket; return Task.FromResult(0); }, () => now);
+        engine.Receive(Message(10, 29, "그동안 많이 힘들었겠다", true, true));
         engine.Receive(Message(10, 30, "안녕")); now = now.AddSeconds(9); engine.Tick(); Wait(() => fake.Count == 1);
         fake.At(0).Result.SetResult(Reply("안녕\nㅎㅎ")); Wait(() => engine.View().First().Preview == "안녕\nㅎㅎ", engine.Tick);
         now = now.AddSeconds(1); Wait(() => pendingTicket != null, engine.Tick);
-        engine.Sending(pendingTicket); engine.Receive(Message(10, 31, "안녕\r\nㅎㅎ", true)); engine.Tick();
+        Check(engine.TryBeginSend(pendingTicket), "Current reply can start sending"); engine.Receive(Message(10, 31, "안녕\r\nㅎㅎ", true)); engine.Tick();
         Check(engine.View().First().Status.Contains("전송 확인"), "Own AI echo is not manual takeover");
-        var unsupported = Message(10, 32, null); unsupported.IsUnsupported = true; engine.Receive(unsupported);
+        engine.Receive(Message(10, 32, "장난은 그만하고 진짜 걱정돼 ㅋㅋ"));
+        now = now.AddSeconds(1);
+        Wait(() => fake.Count == 2, engine.Tick);
+        var toneRequest = PersonalReplyAi.BuildRequest(config.Model, fake.At(1).Prompt);
+        var toneContext = JObject.Parse((string)toneRequest["input"][0]["content"]);
+        var turns = (JArray)toneContext["conversation"];
+        Check((int)toneContext["owner_text_style"]["text_messages"] == 1 && (int)toneContext["owner_text_style"]["without_these_marks"] == 1 &&
+            (int)toneContext["owner_text_style"]["with_ㅎ"] == 0 && (int)toneContext["owner_text_style"]["with_ㅋ"] == 0,
+            "Neither the automated laugh nor the peer's laugh affects owner style on the next request");
+        Check((string)turns[0]["text"] == "그동안 많이 힘들었겠다" && (bool)turns[2]["automatic_reply"] &&
+            (bool)turns[3]["is_latest_message"] && (string)turns[3]["text"] == "장난은 그만하고 진짜 걱정돼 ㅋㅋ",
+            "The model receives the change in tone, the actual words, and the automated reply in order");
+        fake.At(1).Result.SetResult(Reply("어떤 게 제일 걱정돼?"));
+        var unsupported = Message(10, 33, null); unsupported.IsUnsupported = true; engine.Receive(unsupported);
         Check(engine.View().First().Status.Contains("직접 확인"), "Unsupported media pauses instead of guessing"); engine.Stop().GetAwaiter().GetResult();
 
         fake = new FakeAi(); pendingTicket = null;
         engine = new PersonalReplyCoordinator(new[] { a }, config, fake, true, (ticket, token) => { pendingTicket = ticket; return Task.FromResult(0); }, () => now);
         engine.Receive(Message(10, 40, "테스트")); now = now.AddSeconds(9); engine.Tick(); Wait(() => fake.Count == 1);
         fake.At(0).Result.SetResult(Reply("응")); Wait(() => engine.View().First().Preview == "응", engine.Tick);
-        now = now.AddSeconds(1); Wait(() => pendingTicket != null, engine.Tick); engine.Sending(pendingTicket);
+        now = now.AddSeconds(1); Wait(() => pendingTicket != null, engine.Tick); Check(engine.TryBeginSend(pendingTicket), "Current reply can start sending");
         now = now.AddSeconds(61); engine.Tick(); Check(engine.View().First().Status.Contains("전송 기록 미확인"), "Missing receipt pauses without repeat sends");
         engine.Stop().GetAwaiter().GetResult();
         ReplyTiming();
     }
+    private static void PersonMemoryChecks()
+    {
+        now = DateTime.UtcNow;
+        var room = Room(30, 0, "단톡방"); room.Kind = "MultiChat";
+        var directory = Path.Combine(Path.GetTempPath(), "KakaoMemoryTest-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(directory, "people.sqlite");
+        int batches = 0;
+        Func<JArray, CancellationToken, Task<JArray>> extract = (statements, token) =>
+        {
+            Interlocked.Increment(ref batches);
+            var result = new JArray();
+            foreach (JObject item in statements)
+            {
+                var quote = (string)item["text"];
+                result.Add(new JObject { {"source", item["source"]}, {"quote", quote} });
+                result.Add(new JObject { {"source", item["source"]}, {"quote", "invented by model"} });
+            }
+            return Task.FromResult(result);
+        };
+        try
+        {
+            var memory = new PersonalFactMemory(path, new[] { room }, extract);
+            var ai = new FakeAi();
+            var coordinator = new PersonalReplyCoordinator(new[] { room }, new PersonalReplySettings(), ai, false,
+                (t, c) => Task.FromResult(0), () => now, memory: memory);
+            var old = Message(30, 100, "나는 차를 좋아해", history: true);
+            var live = Message(30, 101, "난 커피를 좋아해"); live.AuthorId = 200;
+            live.Nickname = old.Nickname = "동명이인";
+            coordinator.Receive(old); coordinator.Receive(live); coordinator.Receive(live);
+            memory.Tick();
+            Wait(() => memory.Recall(room, new long[] {130,200}).Count == 2);
+            Check(ai.Count == 0 && batches == 1, "History and live facts are available in the running session before any reply");
+            var update = Message(30, 103, "이제 커피 대신 보리차를 마셔"); update.AuthorId = 200;
+            coordinator.Receive(update);
+            var echo = Message(30, 102, "자동으로 보낸 답장", own: true);
+            memory.Observe(room, echo, true);
+            coordinator.Stop().GetAwaiter().GetResult();
+            memory.Stop().GetAwaiter().GetResult();
+            Check(batches == 1, "Stopping with a pending correction does not require another API call");
+
+            memory = new PersonalFactMemory(path, new[] { room }, extract);
+            memory.Observe(room, echo, false); // rediscovered in historical logs
+            memory.Tick();
+            Wait(() => memory.Recall(room, new long[] {200})[200].Count == 2);
+            Check(batches == 2 && memory.Recall(room, new long[] {1}).Count == 0, "Restart resumes one batch and excludes known bot echoes");
+            var recalled = memory.Recall(room, new long[] {130,200});
+            Check(recalled[130].Count == 1 && (string)recalled[130][0]["quote"] == old.Message &&
+                recalled[200].Count == 2 && (string)recalled[200][0]["quote"] == update.Message &&
+                (string)recalled[200][1]["quote"] == live.Message, "Source-backed quotes stay with their sender and corrections are returned first");
+            var otherRoom = Room(31, 130, "다른 방");
+            var otherAccount = Room(30, 130, "같은 방 번호"); otherAccount.AccountPath = "another-account";
+            Check(memory.Recall(otherRoom, new long[] {130}).Count == 0 && memory.Recall(otherAccount, new long[] {130}).Count == 0,
+                "Facts stay in their source account and room");
+            var nextAi = new FakeAi();
+            var next = new PersonalReplyCoordinator(new[] { room }, new PersonalReplySettings(), nextAi, false,
+                (t,c) => Task.FromResult(0), () => now, memory: memory);
+            next.Receive(Message(30, 104, "뭐 마실까?")); now = now.AddSeconds(2);
+            Wait(() => nextAi.Count == 1, next.Tick);
+            var body = PersonalReplyAi.BuildRequest("test", nextAi.At(0).Prompt);
+            var context = JObject.Parse((string)body["input"][0]["content"]);
+            Check((string)context["speaker_memories"]["member_1"][0]["quote"] == old.Message &&
+                !context.ToString().Contains(live.Message), "Next reply recalls the active speaker after a restart without including absent participants");
+            nextAi.At(0).Result.SetResult(Reply("차 마실까?"));
+            next.Stop().GetAwaiter().GetResult();
+            memory.Stop().GetAwaiter().GetResult();
+            using (var db = new ChatSqlite(path, false))
+            {
+                Check(db.Scalar("SELECT COUNT(*) FROM sources WHERE log IN (100,101,102) AND raw IS NULL") == 3 &&
+                    !db.Query("SELECT facts FROM sources WHERE log=100")[0][0].ToString().Contains(old.Message),
+                    "Processed source text is cleared and saved quotes are encrypted");
+            }
+            var handler = new Handler();
+            var envelope = JObject.Parse(Response("reply", ""));
+            envelope["output"][0]["content"][0]["text"] = "{\"facts\":[{\"source\":0,\"quote\":\"테스트\"}]}";
+            handler.SuccessBody = envelope.ToString();
+            using (var client = new PersonalReplyAi("fake", "test", handler))
+                Check(client.ExtractMemories(new JArray(new JObject { {"source",0},{"text","테스트"} }), CancellationToken.None)
+                    .GetAwaiter().GetResult().Count == 1 && (string)JObject.Parse(handler.Json)["text"]["format"]["name"] == "personal_memories",
+                    "Memory extraction uses its structured response over the configured HTTP client");
+        }
+        finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+    }
+
+    private static void GroupReplySelection()
+    {
+        var group = Room(30, 0, "일반 단톡방");
+        group.Kind = "MultiChat";
+        Check(group.SupportsPersonalReply && ChatDatabaseReceiver.MatchesPersonalRoom(group, new[] { group }), "Ordinary group can be selected");
+        var openGroup = Room(31, 0, "오픈 단톡방");
+        openGroup.Kind = "OM";
+        openGroup.LinkId = 1;
+        Reject(() => new ChatDatabaseReceiver(new[] { openGroup }, false));
+
+        now = DateTime.UtcNow;
+        var ai = new FakeAi();
+        var sent = new TaskCompletionSource<PersonalReplyTicket>();
+        var replies = new PersonalReplyCoordinator(new[] { group }, new PersonalReplySettings(), ai, true,
+            (ticket, token) => { sent.TrySetResult(ticket); return Task.FromResult(0); }, () => now);
+        var history = Message(30, 1, "주말 이야기", history: true);
+        history.AuthorId = 200;
+        history.IsDirect = false;
+        history.IsPersonal = true;
+        replies.Receive(history);
+        var latest = Message(30, 2, "나도 갈 수 있어");
+        latest.IsDirect = false;
+        latest.IsPersonal = true;
+        replies.Receive(latest);
+        now = now.AddSeconds(2);
+        Wait(() => ai.Count == 1, replies.Tick);
+        var prompt = ai.At(0).Prompt;
+        var request = PersonalReplyAi.BuildRequest("test", prompt);
+        var input = JObject.Parse((string)request["input"][0]["content"]);
+        Check(prompt.IsGroup && (string)input["conversation"][0]["speaker"] != (string)input["conversation"][1]["speaker"] &&
+            (bool)input["conversation"][1]["is_latest_message"], "Prompt distinguishes participants and marks the latest turn");
+        Reject(() => PersonalReplyAi.Parse(Response("skip", "")));
+        ai.At(0).Result.SetResult(new PersonalReplyDecision { Action = "reaction", Choice = "1200509_037", Text = "" });
+        Wait(() => replies.View()[0].Preview == "[공감] 확인·알겠음", replies.Tick);
+        now = now.AddSeconds(2);
+        Wait(() => sent.Task.IsCompleted, replies.Tick);
+        var reaction = sent.Task.Result;
+        Check(reaction.Room == group && reaction.Action == "reaction" && reaction.Choice == "1200509_037" &&
+            reaction.TargetAuthorId == latest.AuthorId && reaction.TargetLogId == latest.LogId && string.IsNullOrEmpty(reaction.Text),
+            "Group acknowledgement reacts to the latest sender's message with no additional text");
+        sent = new TaskCompletionSource<PersonalReplyTicket>();
+
+        latest = Message(30, 3, "비 온다는데 이번 모임은 공원이랑 도서관 중에 어디가 좋을까?");
+        latest.IsDirect = false;
+        latest.IsPersonal = true;
+        replies.Receive(latest);
+        var pendingStatus = replies.View()[0].Status;
+        replies.ReactionSelected(reaction);
+        Check(replies.View()[0].Status == pendingStatus, "Confirmation of an earlier reaction preserves the newer pending turn");
+        now = now.AddSeconds(2);
+        Wait(() => ai.Count == 2, replies.Tick);
+        var nextRequest = PersonalReplyAi.BuildRequest("test", ai.At(1).Prompt);
+        var nextTurns = JObject.Parse((string)nextRequest["input"][0]["content"])["conversation"];
+        Check((string)nextTurns[1]["owner_reaction"] == "확인·알겠음" && nextTurns[0]["owner_reaction"] == null &&
+            nextTurns[2]["owner_reaction"] == null && input["conversation"][1]["owner_reaction"] == null,
+            "Only the confirmed reaction appears on its original message in the next group request");
+        ai.At(1).Result.SetResult(Reply("비 오면 도서관이 낫겠다"));
+        Wait(() => replies.View()[0].Preview == "비 오면 도서관이 낫겠다", replies.Tick);
+        now = now.AddSeconds(2);
+        Wait(() => sent.Task.IsCompleted, replies.Tick);
+        var delivered = sent.Task.Result;
+        Check(delivered.Action == "reply" && delivered.Room == group && delivered.TargetLogId == latest.LogId && delivered.TargetAuthorId == latest.AuthorId,
+            "Unmentioned group message can produce a reply for the correct room and author");
+        replies.Stop().GetAwaiter().GetResult();
+    }
+
+    private sealed class TextInput : IMentionInput
+    {
+        internal int Sends, Clears;
+        internal string Sent;
+        private InputMentionSnapshot current = Snapshot("");
+        private static InputMentionSnapshot Snapshot(string text)
+        { return new InputMentionSnapshot { Text = text + "\r", Mentions = new InputMention[0] }; }
+        internal void Edit(string text) { current = Snapshot(text); }
+        public InputMentionSnapshot Read() { return current; }
+        public void BeginMention(InputMentionSnapshot empty, string seed) { Edit(seed); }
+        public InputMentionSnapshot Append(InputMentionSnapshot owned, string text)
+        { Edit(owned.Text.TrimEnd('\r') + text); return current; }
+        public void SendOnce(InputMentionSnapshot ready) { Sends++; Sent = ready.Text; Edit(""); }
+        public void Clear(InputMentionSnapshot owned) { Clears++; Edit(""); }
+        public void ChooseCandidate(InputMentionSnapshot seed) { throw new NotSupportedException(); }
+        public InputMentionSnapshot Retarget(InputMentionSnapshot owned, long id) { throw new NotSupportedException(); }
+    }
+
+    private static void InterruptedTextInput()
+    {
+        var ticket = new PersonalReplyTicket { Text = "반가워" };
+        Action<string> unexpectedPause = reason => { throw new Exception("Unexpected pause: " + reason); };
+        for (int cancelAt = 1; cancelAt <= 4; cancelAt++)
+        {
+            var input = new TextInput();
+            int stage = 0;
+            Func<bool> current = () => ++stage != cancelAt;
+            StaInputWorker.Instance.Invoke(() => PersonalReplyService.SendText(ticket, input, current, current, unexpectedPause));
+            Check(input.Sends == 0 && input.Read().IsEmpty && input.Clears == (cancelAt == 1 ? 0 : 1),
+                "Revocation during text preparation returns normally and clears only the owned draft");
+        }
+        var edited = new TextInput();
+        int checksMade = 0;
+        PersonalReplyService.SendText(ticket, edited, () =>
+        {
+            if (++checksMade == 1) return true;
+            edited.Edit("내가 작성 중");
+            return false;
+        }, () => true, unexpectedPause);
+        Check(edited.Sends == 0 && edited.Clears == 0 && edited.Read().Text == "내가 작성 중\r", "Manual edit survives cancellation");
+        string pauseReason = null;
+        PersonalReplyService.SendText(ticket, edited, () => true, () => true, reason => pauseReason = reason);
+        Check(pauseReason != null && edited.Sends == 0 && edited.Clears == 0, "Existing manual draft pauses normally and remains intact");
+        var next = new TextInput();
+        StaInputWorker.Instance.Invoke(() => PersonalReplyService.SendText(ticket, next, () => true, () => true, unexpectedPause));
+        Check(next.Sends == 1 && next.Sent == "반가워\r", "Next current reply sends once on the same worker");
+    }
+
     private static void ReplyTiming()
     {
         // A legacy fixed delay must not slow down the new length-based timing.
@@ -196,14 +413,19 @@ internal static partial class PersonalReplyTests
             var fake = new FakeAi(); PersonalReplyTicket sent = null; int sends = 0;
             var engine = new PersonalReplyCoordinator(new[] { room }, config, fake, true,
                 (ticket, token) => { Interlocked.Increment(ref sends); sent = ticket; return Task.FromResult(0); }, () => now);
-            engine.Receive(Message(10, 100, "안녕")); now = now.AddSeconds(1); engine.Tick(); Wait(() => fake.Count == 1);
+            var incoming = Message(10, 100, "안녕");
+            engine.Receive(incoming); now = now.AddSeconds(1); engine.Tick(); Wait(() => fake.Count == 1);
             var reply = new string('가', sample[0]); fake.At(0).Result.SetResult(Reply(reply));
             Wait(() => engine.View().First().Preview == reply, engine.Tick);
             now = now.AddMilliseconds(sample[1] - 1); engine.Tick(); Thread.Sleep(20);
             Check(sent == null && sends == 0, "No early send for " + sample[0] + " characters");
             now = now.AddMilliseconds(1); Wait(() => sent != null, engine.Tick);
-            Check(sent.Text == reply && engine.CanSend(sent) && sent.Expires == now.AddSeconds(30), "Length deadline dispatches with full send lifetime");
+            Check(sent.Text == reply && engine.CanSend(sent) && sent.Expires == DateTimeOffset.FromUnixTimeSeconds(incoming.SendAt).UtcDateTime.AddMinutes(5), "Send deadline follows the age of the incoming message");
             engine.Tick(); engine.Tick(); Thread.Sleep(20); Check(sends == 1, "Repeated ticks do not duplicate a delayed send");
+            now = now.AddSeconds(31);
+            Check(engine.CanSend(sent), "Queue delay over 30 seconds still allows a current reply");
+            now = sent.Expires.AddSeconds(1);
+            Check(!engine.TryBeginSend(sent) && engine.View().First().Status.Contains("새 메시지 대기"), "Expired input returns to waiting without throwing");
             engine.Stop().GetAwaiter().GetResult();
         }
         Check(PersonalReplyCoordinator.ReplyDelay(string.Concat(Enumerable.Repeat("\U0001F600", 16))) == TimeSpan.FromSeconds(2), "Emoji surrogate pairs count as visible characters");
@@ -241,7 +463,7 @@ internal static partial class PersonalReplyTests
             (ticket, token) => { quickSent = ticket; return Task.FromResult(0); }, () => now);
         quick.Receive(Message(10, 300, "안녕")); now = now.AddSeconds(1); quick.Tick(); Wait(() => quickAi.Count == 1);
         quickAi.At(0).Result.SetResult(Reply("응")); Wait(() => quick.View().First().Preview == "응", quick.Tick);
-        now = now.AddSeconds(1); Wait(() => quickSent != null, quick.Tick); quick.Sending(quickSent);
+        now = now.AddSeconds(1); Wait(() => quickSent != null, quick.Tick); Check(quick.TryBeginSend(quickSent), "Quick reply can start sending");
         var firstSentAt = now; quick.Receive(Message(10, 301, "응", true)); quick.Tick();
         quick.Receive(Message(10, 302, "다음 질문")); now = now.AddSeconds(1); quick.Tick(); Wait(() => quickAi.Count == 2);
         Check(now - firstSentAt < TimeSpan.FromSeconds(15), "Short follow-up is not blocked by the removed fifteen-second cooldown");

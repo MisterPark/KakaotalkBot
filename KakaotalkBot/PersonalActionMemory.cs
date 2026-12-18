@@ -45,7 +45,7 @@ namespace KakaotalkBot
             if (valid) return;
             string label = step == "Pack" ? "이모티콘 팩" : step == "Emoticon" ? "이모티콘 항목" :
                 step == "Draft" || step == "DraftController" ? "전송 대기 이모티콘" :
-                step == "Reaction" || step == "ReactionContext" ? "공감 대상" :
+                step == "ReactionBounds" || step == "MatchesReactionContext" ? "공감 대상" :
                 step == "EmoticonPicker" ? "이모티콘 선택창" : step == "Room" ? "채팅방" :
                 step == "Act" ? "클릭 위치" : "응답 항목";
             throw new InvalidOperationException("카카오톡 " + label + "을 확인하지 못했습니다. 전송하지 않습니다. [" + step + ":" + line + "]");
@@ -208,29 +208,40 @@ namespace KakaotalkBot
             }
             Require(matches.Count == 1); return matches[0];
         }
-        internal void ReactionContext(ulong popup, ulong room, long chat, long log)
+        internal bool MatchesReactionContext(ulong popup, ulong room, long chat, long log)
         {
-            Require(Is(popup, ".?AVReactionPickerWnd@@") && log > 0 && U(popup + 0x638) == (ulong)log);
+            if (!Is(popup, ".?AVReactionPickerWnd@@") || log <= 0 || U(popup + 0x638) != (ulong)log) return false;
             ulong reaction = U(U(room + 0x640) + 0x370), shared = U(reaction + 0x60);
-            Require(U(popup + 0x5E0) == reaction && U(popup + 0x630) == shared && U(shared + 0x40) == (ulong)chat);
+            return U(popup + 0x5E0) == reaction && U(popup + 0x630) == shared && U(shared + 0x40) == (ulong)chat;
         }
-        internal Rectangle Reaction(ulong popup, ulong room, long chat, long log, string code, out IntPtr window)
+        internal List<Rectangle> ReactionBounds(ulong popup, ulong room, long chat, long log, string code, out IntPtr window, out int scrollY)
         {
-            ReactionContext(popup, room, chat, log);
-            ulong view = popup + 0x650; Require(Is(view, ".?AVReactionPickerContentView@@")); window = (IntPtr)(long)U(view + 0x40);
-            ulong grid = U(view + 0x5C0), position = U(grid + 0x140);
-            Require(Is(grid, ".?AVRecycleViewWidget@xp@@") && Is(position, ".?AVListViewPositionManager_SectionedGrid@xp@@"));
+            window = IntPtr.Zero;
+            scrollY = 0;
+            if (!MatchesReactionContext(popup, room, chat, log)) return null;
+            ulong view = popup + 0x650;
+            if (!Is(view, ".?AVReactionPickerContentView@@")) return null;
+            window = (IntPtr)(long)U(view + 0x40);
+            ulong grid = U(view + 0x5C0);
+            if (!Is(grid, ".?AVRecycleViewWidget@xp@@")) return null;
+            ulong position = U(grid + 0x140);
+            if (!Is(position, ".?AVListViewPositionManager_SectionedGrid@xp@@")) return null;
+            int scrollX = I(grid + 0x130);
+            scrollY = I(grid + 0x134);
             var found = new List<Rectangle>();
+            if (U(position + 0x38) == 0) return found;
             foreach (ulong node in Tree(position + 0x38, 1000))
             {
                 ulong row = U(node + 0x20), model = U(row + 0x30);
                 if (!Is(model, ".?AVReactionPickerItemData@@")) continue;
                 if (I(model + 8) != 2 || StdString(model + 0x10) != code) continue;
-                ulong holder = U(row + 0x60); Require(Is(holder, ".?AVReactionPickerItemViewHolder@@") && U(holder + 8) == U(row + 0x58) && U(row + 0x70) == model);
-                ulong button = U(holder + 0x20); Require(Is(button, ".?AVButtonWidget@xp@@") && CString(U(button + 0x18)) == "btn_reaction_item");
-                var bounds = Rect(button + 0x80); bounds.Offset(-I(grid + 0x130), -I(grid + 0x134)); found.Add(bounds);
+                ulong holder = U(row + 0x60);
+                if (!Is(holder, ".?AVReactionPickerItemViewHolder@@") || U(holder + 8) != U(row + 0x58) || U(row + 0x70) != model) continue;
+                ulong button = U(holder + 0x20);
+                if (!Is(button, ".?AVButtonWidget@xp@@") || CString(U(button + 0x18)) != "btn_reaction_item") continue;
+                var bounds = Rect(button + 0x80); bounds.Offset(-scrollX, -scrollY); found.Add(bounds);
             }
-            Require(found.Count == 1); return found[0];
+            return found;
         }
         private ulong CompleteRow(ulong pointer)
         {

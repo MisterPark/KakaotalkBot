@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.Linq;
 using System.Threading.Tasks;
 using KakaotalkBot;
@@ -18,6 +19,8 @@ internal static partial class PersonalReplyTests
     {
         DraftMemoryChecks();
         PickerReuseChecks();
+        ReactionSelectionChecks();
+        PointerReadinessChecks();
         var item = new PersonalEmoticon { Pack = "2227359", Index = 1, Title = "테스트 팩", Meaning = "웃음" };
         var items = new[] { item };
         var reaction = PersonalReplyAi.Parse(ActionResponse("reaction", "1200509_021"));
@@ -55,18 +58,31 @@ internal static partial class PersonalReplyTests
         Check(candidates.Any(e => e.Id == many[999].Id) && candidates.Any(e => e.Id == many[998].Id), "Favorites and relevant meanings beyond the former 400-item cutoff remain selectable");
         Check(candidates.Select(e => e.Pack).Distinct().Count() == 100, "Many owned packs get candidate coverage instead of prefix truncation");
         now = new DateTime(2026, 11, 24, 0, 0, 0, DateTimeKind.Utc);
-        var usage = new PersonalEmoticonHistory();
+        var usage = new PersonalExpressionHistory();
         usage.Add(Sticker(10, 1, "1111111:2", false, true)); now = now.AddSeconds(10); usage.Add(Sticker(10, 2, item.Id, true, true));
         usage.Add(Sticker(10, 3, "1111111:2", false, true)); usage.Add(Message(10, 4, "다른 화제")); usage.Add(Sticker(10, 5, item.Id, true, true));
         usage.Add(Sticker(10, 6, "1111111:2", false, true)); now = now.AddSeconds(901); usage.Add(Sticker(10, 7, item.Id, true, true));
-        var history = usage.Snapshot(items);
+        var history = usage.EmoticonUsage(items);
         Check((int)history["owner_favorites"][0]["count"] == 3 && (int)history["contact_favorites"][0]["count"] == 3, "Own and contact frequencies stay separate");
         Check(history["reply_pairs"].Count() == 1 && (int)history["reply_pairs"][0]["count"] == 1, "Pairs exclude intervening messages and long time gaps");
-        Check(usage.Snapshot(new PersonalEmoticon[0])["reply_pairs"].Count() == 0, "Past pairs do not authorize unavailable stickers");
-        var otherUsage = new PersonalEmoticonHistory();
-        Check(otherUsage.Snapshot(items)["owner_favorites"].Count() == 0, "Usage statistics are per conversation");
+        Check(usage.EmoticonUsage(new PersonalEmoticon[0])["reply_pairs"].Count() == 0, "Past pairs do not authorize unavailable stickers");
+        usage.Add(Message(10, 8, "축하해ㅋㅋㅋㅋ", true));
+        usage.Add(Message(10, 9, "고마워ㅠㅠㅎㅎ", true));
+        usage.Add(Message(10, 10, "내일 보자", true));
+        usage.Add(Message(10, 11, "다른 사람 ㅋㅋㅋㅋ"));
+        usage.Add(Message(10, 12, "자동답장 ㅋㅋ", true), true);
+        usage.Add(Sticker(10, 13, item.Id, true, false), true);
+        var style = usage.TextStyle();
+        Check((int)style["text_messages"] == 3 && (int)style["with_ㅋ"] == 1 && (int)style["with_ㅎ"] == 1 &&
+            (int)style["with_ㅜ_or_ㅠ"] == 1 && (int)style["without_these_marks"] == 1,
+            "Style counts messages, including unmarked replies, and excludes peers, stickers and known bot echoes");
+        Check((int)usage.EmoticonUsage(items)["owner_favorites"][0]["count"] == 3, "Automated sticker does not reinforce favorites");
+        var otherUsage = new PersonalExpressionHistory();
+        Check(otherUsage.EmoticonUsage(items)["owner_favorites"].Count() == 0, "Usage statistics are per conversation");
         for (int n = 0; n < 1010; n++) usage.Add(Message(10, 100+n, "새 대화"));
-        Check((int)usage.Snapshot(items)["sample_messages"] == 1000 && usage.Snapshot(items)["owner_favorites"].Count() == 0, "Statistics have a bounded rolling window");
+        Check((int)usage.EmoticonUsage(items)["sample_messages"] == 1000 && usage.EmoticonUsage(items)["owner_favorites"].Count() == 0, "Statistics have a bounded rolling window");
+
+        Check((int)usage.TextStyle()["text_messages"] == 0 && (int)otherUsage.TextStyle()["text_messages"] == 0, "Style evidence expires and stays local to its room");
 
         var fake = new FakeAi(); var room = Room(10,110,"테스트 상대"); PersonalReplyTicket sent = null;
         var engine = new PersonalReplyCoordinator(new[] {room}, new PersonalReplySettings(), fake, true,
@@ -78,7 +94,7 @@ internal static partial class PersonalReplyTests
         fake.At(0).Result.SetResult(sticker); Wait(() => engine.View()[0].Preview.StartsWith("[이모티콘]"), engine.Tick);
         now = now.AddSeconds(1); engine.Tick(); Wait(() => sent != null);
         Check(sent.Action == "emoticon" && sent.Choice == item.Id && sent.TargetLogId == 52, "Only the chosen sticker and original incoming log are queued");
-        engine.Sending(sent); engine.Receive(Sticker(10, 53, item.Id, true, false)); engine.Tick();
+        Check(engine.TryBeginSend(sent), "Current sticker can start sending"); engine.Receive(Sticker(10, 53, item.Id, true, false)); engine.Tick();
         Check(engine.View()[0].Status.Contains("전송 확인"), "Sticker echo is not mistaken for manual takeover");
         engine.Receive(Sticker(10, 54, "2227359:9", true, false));
         Check(engine.View()[0].Status.Contains("직접 답장"), "Different manual sticker pauses automatic responses");
@@ -139,14 +155,88 @@ internal static partial class PersonalReplyTests
             f.U(f.Controller + 0x30, f.Room); f.U(f.View + 0x40, f.Model + 16); Reject(() => memory.Draft(f.Room));
         }
     }
+    private static void PointerReadinessChecks()
+    {
+        int waits = 0, focusRequests = 0, inputs = 0;
+        string reason = null;
+        bool ok = PersonalActionSender.TryPointerInput(() => true, () => waits >= 2, () => waits >= 4,
+            () => { Check(waits >= 2, "Wait for key release before activating the room"); focusRequests++; },
+            () => { Check(waits >= 4, "Wait for foreground confirmation before input"); inputs++; return true; },
+            () => waits++, text => reason = text);
+        Check(ok && focusRequests == 1 && inputs == 1 && reason == null, "Background room can become ready and receive input once");
+
+        foreach (var blocked in new[] { "focus", "keys", "layout" })
+        {
+            focusRequests = inputs = 0; reason = null;
+            ok = PersonalActionSender.TryPointerInput(() => true, () => blocked != "keys", () => blocked != "focus",
+                () => focusRequests++, () => { inputs++; return false; }, () => { }, text => reason = text);
+            string detail = blocked == "focus" ? "창" : blocked == "keys" ? "버튼" : "위치";
+            Check(!ok && reason != null && reason.Contains(detail) && focusRequests == (blocked == "focus" ? 1 : 0) &&
+                (blocked == "layout" || inputs == 0), "Persistent " + blocked + " is reported without throwing or sending");
+        }
+        bool current = true;
+        inputs = 0; reason = null;
+        ok = PersonalActionSender.TryPointerInput(() => current, () => false, () => true, () => { },
+            () => { inputs++; return true; }, () => { current = false; }, text => reason = text);
+        Check(!ok && inputs == 0 && reason == null, "A superseding message cancels the wait without pausing the new ticket");
+
+        int layouts = 0;
+        ok = PersonalActionSender.TryPointerInput(() => true, () => true, () => true, () => { },
+            () => ++layouts == 3, () => { }, text => reason = text);
+        Check(ok && layouts == 3 && reason == null, "A moving control is checked again before input");
+    }
+
+    private static void ReactionSelectionChecks()
+    {
+        var page = new PersonalActionSender.ReactionPage {
+            View = new OpenChatRoomCleaner.Window { Bounds = new Rectangle(100, 100, 180, 100) },
+            Matches = new List<Rectangle>(), ScrollY = 100 };
+        var expected = new Rectangle(20, 10, 24, 24);
+        int reads = 0, clicks = 0, wheels = 0;
+        bool picked = PersonalActionSender.TryPickReaction(() =>
+        {
+            if (++reads == 3) page.Matches.AddRange(new[] { new Rectangle(0, -40, 24, 24), new Rectangle(60, 10, 24, 24), expected });
+            return page;
+        }, () => true, (p, button) => { clicks++; return button == expected; },
+            (p, down) => { wheels++; return true; }, () => { });
+        Check(picked && clicks == 1 && wheels == 0, "Delayed and repeated buttons select one visible copy before scrolling");
+
+        clicks = wheels = 0;
+        page.Matches.Clear();
+        picked = PersonalActionSender.TryPickReaction(() => page, () => true, (p, button) => { clicks++; return button == expected; },
+            (p, down) =>
+            {
+                wheels++;
+                page.ScrollY = down ? page.ScrollY + 100 : 0;
+                if (page.ScrollY == 200) page.Matches.Add(expected);
+                return true;
+            }, () => { });
+        Check(picked && clicks == 1 && wheels == 3, "Search from a saved scroll position finds a later virtualized button");
+
+        page.ScrollY = 0;
+        page.Matches.Clear();
+        clicks = wheels = 0;
+        picked = PersonalActionSender.TryPickReaction(() => page, () => true, (p, button) => { clicks++; return true; },
+            (p, down) => { wheels++; return true; }, () => { });
+        Check(!picked && clicks == 0 && wheels == 1, "A missing button at the end of the list finishes without a click or exception");
+        bool current = true;
+        picked = PersonalActionSender.TryPickReaction(() => page, () => current, (p, button) => { clicks++; return true; },
+            (p, down) => { wheels++; return true; }, () => { current = false; });
+        Check(!picked && clicks == 0 && wheels == 1, "A revoked ticket stops the search before any input");
+    }
+
     private static void PickerReuseChecks()
     {
         var existing = new object(); int opens = 0, waits = 0, validations = 0;
-        var reused = PersonalActionSender.OpenOrReusePicker(() => existing, () => opens++, () => { waits++; return new object(); }, p => { Check(ReferenceEquals(p, existing), "Existing picker is the one validated"); validations++; });
+        var reused = PersonalActionSender.OpenOrReusePicker(() => existing, () => { opens++; return true; }, () => { waits++; return new object(); }, p => { Check(ReferenceEquals(p, existing), "Existing picker is the one validated"); validations++; });
         Check(ReferenceEquals(reused, existing) && opens == 0 && waits == 0 && validations == 1, "A picker left open after sending is reused without toggling the opener");
-        var opened = PersonalActionSender.OpenOrReusePicker(() => (object)null, () => opens++, () => { waits++; return existing; }, p => validations++);
+        var cancelled = PersonalActionSender.OpenOrReusePicker(() => (object)null, () => false, () => { waits++; return existing; }, p => validations++);
+        Check(cancelled == null && waits == 0 && validations == 1, "Revoked picker open returns without waiting or validating");
+        cancelled = PersonalActionSender.OpenOrReusePicker(() => (object)null, () => true, () => (object)null, p => validations++);
+        Check(cancelled == null && validations == 1, "Cancellation while waiting for the popup returns without an exception");
+        var opened = PersonalActionSender.OpenOrReusePicker(() => (object)null, () => { opens++; return true; }, () => { waits++; return existing; }, p => validations++);
         Check(ReferenceEquals(opened, existing) && opens == 1 && waits == 1 && validations == 2, "Closed picker is opened exactly once and validated");
-        Reject(() => PersonalActionSender.OpenOrReusePicker(() => existing, () => opens++, () => existing, p => { throw new InvalidOperationException("Wrong room"); }));
+        Reject(() => PersonalActionSender.OpenOrReusePicker(() => existing, () => { opens++; return true; }, () => existing, p => { throw new InvalidOperationException("Wrong room"); }));
         Check(opens == 1, "An unrelated existing picker is rejected without toggling or reopening it");
         var f = new ActionMemoryFixture();
         ulong popup = f.Allocate(4096), vm = f.Allocate(512); var roomWindow = new IntPtr(0x12345);
@@ -160,9 +250,20 @@ internal static partial class PersonalReplyTests
             ulong reaction = f.Allocate(128), shared = f.Allocate(128), reactionPopup = f.Allocate(4096);
             f.Type(reactionPopup, ".?AVReactionPickerWnd@@"); f.U(f.Vm + 0x370, reaction); f.U(reaction + 0x60, shared);
             f.U(shared + 0x40, 10); f.U(reactionPopup + 0x638, 25); f.U(reactionPopup + 0x5E0, reaction); f.U(reactionPopup + 0x630, shared);
-            memory.ReactionContext(reactionPopup, f.Room, 10, 25); Check(true, "Existing reaction picker matches the intended message");
-            Reject(() => memory.ReactionContext(reactionPopup, f.Room, 10, 26));
-            Reject(() => memory.ReactionContext(reactionPopup, f.Room, 11, 25));
+            Check(memory.MatchesReactionContext(reactionPopup, f.Room, 10, 25), "Existing reaction picker matches the intended message");
+            Check(!memory.MatchesReactionContext(reactionPopup, f.Room, 10, 26), "Wrong message cannot supply a reaction button");
+            Check(!memory.MatchesReactionContext(reactionPopup, f.Room, 11, 25), "Wrong chat cannot supply a reaction button");
+            IntPtr handle;
+            int scroll;
+            ulong view = reactionPopup + 0x650, grid = f.Allocate(512), position = f.Allocate(256), head = f.Allocate(64);
+            f.Type(view, ".?AVReactionPickerContentView@@"); f.U(view + 0x40, 123); f.U(view + 0x5C0, grid);
+            f.Type(grid, ".?AVRecycleViewWidget@xp@@"); f.U(grid + 0x140, position);
+            f.Type(position, ".?AVListViewPositionManager_SectionedGrid@xp@@"); f.U(position + 0x38, head);
+            f.Put(head + 25, new byte[] { 1 }); f.U(head + 8, head);
+            Check(memory.ReactionBounds(reactionPopup, f.Room, 10, 25, "1200509_037", out handle, out scroll).Count == 0,
+                "An empty reaction grid returns no matches without throwing");
+            Check(memory.ReactionBounds(reactionPopup, f.Room, 10, 26, "1200509_037", out handle, out scroll) == null,
+                "A different message is never used even when the picker exists");
         }
     }
 }

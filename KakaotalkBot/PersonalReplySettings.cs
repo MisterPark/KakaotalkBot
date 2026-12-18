@@ -21,6 +21,7 @@ namespace KakaotalkBot
         public string ProtectedApiKey { get; set; }
         public string OwnerNotes { get; set; } = "짧고 자연스럽게 대화한다. 상대에게 평소 쓰던 존댓말/반말과 이모티콘 사용을 따른다.";
         public bool ImportHistory { get; set; } = true;
+        public bool RememberPeople { get; set; } = true;
         public List<PersonalContactSettings> Contacts { get; set; } = new List<PersonalContactSettings>();
         internal static string FilePath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PersonalAI", "settings.json"); } }
         private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("KakaotalkBot.PersonalAI.v1");
